@@ -16,7 +16,7 @@ struct CheckRow: Identifiable {
 enum Phase { case checking, ready, failed, switching, done, fixing }
 
 final class VM: ObservableObject {
-    @Published var rows: [CheckRow] = [
+    private static let baseRows: [CheckRow] = [
         CheckRow(name: "代理状态", icon: "cpu"),
         CheckRow(name: "TUN 网卡", icon: "cable.connector"),
         CheckRow(name: "出口 IP", icon: "globe.americas"),
@@ -31,7 +31,15 @@ final class VM: ObservableObject {
         CheckRow(name: "客户端语言", icon: "character.bubble"),
         CheckRow(name: "ASN 属性", icon: "network"),
         CheckRow(name: "生态可达性", icon: "antenna.radiowaves.left.and.right"),
+        CheckRow(name: "设备检查门控", icon: "lock.shield"),
+        CheckRow(name: "特征端口", icon: "server.rack"),
+        CheckRow(name: "Hosts 完整性", icon: "doc.text.magnifyingglass"),
+        CheckRow(name: "系统代理", icon: "switch.2"),
+        CheckRow(name: "DevTools 配置", icon: "wrench.and.screwdriver"),
+        CheckRow(name: "TLS 证书链", icon: "checkmark.shield"),
     ]
+
+    @Published var rows: [CheckRow] = VM.baseRows
     @Published var phase: Phase = .checking
     @Published var current = "?"
     @Published var hasB = false
@@ -57,7 +65,7 @@ final class VM: ObservableObject {
                 if p.isRunning { timedOut = true; p.terminate() }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
-            do { try p.launch() } catch {
+            do { try p.run() } catch {
                 DispatchQueue.main.async { done("FAIL:无法启动脚本 \(error.localizedDescription)") }
                 return
             }
@@ -83,7 +91,7 @@ final class VM: ObservableObject {
         phase = .checking
         banner = ""
         note = ""
-        for i in rows.indices { rows[i].state = .pending; rows[i].detail = "" }
+        rows = Self.baseRows
         run(["checkdetail"]) { out in
             // 输出为空时回退到脚本落盘的结果文件(双保险)
             var raw = out
@@ -92,35 +100,46 @@ final class VM: ObservableObject {
             }
             let out = raw
             var allOk = true
-            var matched = 0
+            var matchedBaseKeys = Set<String>()
             let keyMap: [String: String] = [
                 "代理状态": "代理状态", "TUN网卡": "TUN 网卡", "出口IP": "出口 IP",
                 "IP一致": "IP 与上次一致", "时区": "时区锁定", "地区": "地区(美国)",
                 "IPv6": "IPv6 关闭", "DNS": "DNS 走隧道", "WebRTC": "WebRTC",
                 "保镖": "保镖在线", "路由覆盖": "路由覆盖",
                 "客户端语言": "客户端语言", "ASN属性": "ASN 属性", "生态可达性": "生态可达性",
+                "设备检查门控": "设备检查门控", "特征端口": "特征端口", "Hosts完整性": "Hosts 完整性",
+                "系统代理": "系统代理", "DevTools配置": "DevTools 配置", "TLS证书链": "TLS 证书链",
             ]
-            for line in out.split(separator: "\n") {
+            for rawLine in out.split(separator: "\n") {
+                let line = rawLine.trimmingCharacters(in: .whitespaces)
+                if line.isEmpty || line.hasPrefix("#") { continue }
                 let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
                 guard parts.count == 2 else { continue }
+                let key = parts[0]
                 let rhs = parts[1]
                 let status = rhs.split(separator: ":", maxSplits: 1).map(String.init)
                 let code = status[0]
                 let detail = status.count > 1 ? status[1] : ""
-                guard let rowName = keyMap[parts[0]], let idx = self.rows.firstIndex(where: { $0.name == rowName }) else { continue }
-                matched += 1
+                let state: RowState
                 switch code {
-                case "ok": self.rows[idx].state = .ok
-                case "warn": self.rows[idx].state = .warn
-                default: self.rows[idx].state = .fail; allOk = false
+                case "ok": state = .ok
+                case "warn": state = .warn
+                default: state = .fail; allOk = false
                 }
-                self.rows[idx].detail = detail
+                if let rowName = keyMap[key], let idx = self.rows.firstIndex(where: { $0.name == rowName }) {
+                    matchedBaseKeys.insert(rowName)
+                    self.rows[idx].state = state
+                    self.rows[idx].detail = detail
+                } else {
+                    // 前向兼容: 脚本新增检查项时自动展示并参与 Fail-Closed 拦截，绝不静默丢弃
+                    self.rows.append(CheckRow(name: key, icon: "shield.lefthalf.filled", state: state, detail: detail))
+                }
             }
             self.run(["status"]) { st in
                 self.current = st.contains("current=B") ? "B" : (st.contains("current=A") ? "A" : "未初始化")
                 self.hasB = st.contains("hasB=1")
-                if matched < self.rows.count {
-                    self.banner = "检测输出不完整(\(matched)/\(self.rows.count))，请点重新检查"
+                if matchedBaseKeys.count < Self.baseRows.count {
+                    self.banner = "检测输出不完整(\(matchedBaseKeys.count)/\(Self.baseRows.count))，请点重新检查"
                     self.phase = .failed
                 } else {
                     self.phase = allOk ? .ready : .failed
@@ -143,17 +162,19 @@ final class VM: ObservableObject {
         phase = .switching
         banner = "正在切换到账号 \(target)…"
         run(["switch", target], timeout: 180) { out in
-            if out.hasPrefix("FAIL:") {
+            let lines = out.split(separator: "\n").map(String.init)
+            if let failLine = lines.first(where: { $0.hasPrefix("FAIL:") }) {
                 self.phase = .failed
-                self.banner = String(out.dropFirst(5))
+                self.banner = String(failLine.dropFirst(5))
                 return
             }
+            let isSame = lines.contains { $0.hasPrefix("INFO:") }
             var extra = ""
             if target == "B" && !self.hasB { extra = "B 号首次使用：请在打开的 Claude 里登录 B 账号，登录一次即可。" }
-            if out.hasPrefix("INFO:") { extra = "" }
+            if isSame { extra = "" }
             self.current = target
             self.phase = .done
-            self.banner = out.hasPrefix("INFO:") ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
+            self.banner = isSame ? "当前已是账号 \(target)" : "已切换到账号 \(target)"
             self.note = extra
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
                 NSApplication.shared.terminate(nil)
@@ -172,20 +193,21 @@ struct ContentView: View {
         ZStack {
             LinearGradient(colors: [Color(red: 0.07, green: 0.08, blue: 0.13), Color(red: 0.10, green: 0.07, blue: 0.16)],
                            startPoint: .top, endPoint: .bottom).ignoresSafeArea()
-            VStack(spacing: 16) {
+            VStack(spacing: 12) {
                 header
-                checksCard
+                ScrollView(.vertical, showsIndicators: false) {
+                    checksCard
+                }
                 if vm.phase == .ready || vm.phase == .switching || vm.phase == .done {
                     accountCard
                 } else if vm.phase == .failed || vm.phase == .fixing {
                     retryCard
                 }
-                Spacer(minLength: 0)
                 footer
             }
-            .padding(20)
+            .padding(18)
         }
-        .frame(width: 440, height: 820)
+        .frame(width: 480, height: 820)
         .onAppear { vm.refresh() }
     }
 
@@ -241,11 +263,16 @@ struct ContentView: View {
                     Text(row.name).font(.callout).foregroundColor(.white.opacity(0.9))
                     Spacer()
                     if !row.detail.isEmpty {
-                        Text(row.detail).font(.caption).foregroundColor(.white.opacity(0.45)).lineLimit(1)
+                        Text(row.detail)
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.45))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(row.detail)
                     }
                     stateIcon(row.state)
                 }
-                .padding(.vertical, 7).padding(.horizontal, 12)
+                .padding(.vertical, 5).padding(.horizontal, 12)
                 if idx < vm.rows.count - 1 {
                     Divider().background(Color.white.opacity(0.08))
                 }
@@ -378,8 +405,8 @@ struct NoticeView: View {
 
     let sections: [(String, String)] = [
         ("Full-Tunnel 全流量接管", "基于 TUN 虚拟网卡的内核级流量劫持，配合 Fake-IP DNS 解析机制，包括 UDP 在内的全部出站流量在网络栈底层被强制路由至加密隧道，应用层无法旁路。"),
-        ("Environment Audit 环境一致性审计", "每次启动前执行 14 项环境指纹审计：Egress IP 归属地与 ASN 属性、时区与 Geo-location 一致性、Locale、IPv6 双栈旁路、DNS Leak、WebRTC/STUN 多节点交叉探测等。任一指标不达标即 Block-on-Fail，杜绝带病启动。"),
-        ("Kill-Switch 断网急停", "常驻守护进程以 10 秒周期巡检隧道健康度，隧道中断即刻终止受保护进程，确保没有任何数据包经物理网卡直连——Zero-Egress Guarantee。"),
+        ("Environment Audit 环境一致性审计", "每次启动前执行 20 项环境指纹审计：Egress IP 归属地与 ASN 属性、时区与 Geo-location 一致性、Locale、前 4 首选语言、IPv6 双栈旁路、DNS Leak、WebRTC/STUN 探测、特征端口、Hosts 完整性、系统代理、DevTools 配置及 SIP 内置公共根 TLS 证书链校验。任一指标不达标即 Block-on-Fail，杜绝带病启动。"),
+        ("Kill-Switch 断网急停", "常驻守护进程以 0.5 秒高频巡检隧道健康度，隧道中断即刻终止受保护进程，确保没有任何数据包经物理网卡直连——Zero-Egress Guarantee。"),
         ("Route Coverage 路由覆盖", "用行为验证代替配置文本：Claude 全家族域名必须解析为 Shadowrocket 的 Fake-IP，证明其命中了代理规则；任一域名拿到真实 IP 即判定路由未覆盖。"),
         ("Session Isolation 会话隔离快照", "多账号采用完整快照隔离：各账号持有独立的 Device Fingerprint、OAuth Credential 与本地状态，切换即物理交换数据卷，账号间零交叉污染。"),
         ("Drift Self-Healing 配置漂移自愈", "针对系统时区漂移、代理组件异常退出等常见问题，内置 Watchdog 周期性校验并自动回滚至基线状态，全程留痕、可审计。"),
